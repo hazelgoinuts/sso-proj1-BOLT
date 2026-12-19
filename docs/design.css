@@ -1,0 +1,13 @@
+body{font-family:"PingFang SC","Helvetica Neue",sans-serif;font-size:10.5pt;line-height:1.55;max-width:none;margin:0 6mm;color:#111}
+h1{font-size:18pt} h2{font-size:14pt;margin-top:1.4em;border-bottom:1px solid #ccc} h3{font-size:12pt}
+table{border-collapse:collapse;margin:.6em 0;font-size:8.5pt;page-break-inside:avoid} th,td{border:1px solid #bbb;padding:2px 5px;vertical-align:top}
+th{background:#f2f2f2} code{font-family:Menlo,monospace;font-size:8.5pt;background:#f5f5f5;padding:0 2px}
+pre{background:#f5f5f5;padding:6px;font-size:8.5pt;white-space:pre-wrap} img{max-width:100%} blockquote{color:#555;border-left:3px solid #ccc;margin-left:0;padding-left:10px}
+@page{size:A4;margin:14mm 12mm}
+li table{font-size:7.5pt} li table td, li table th{padding:2px 3px} ul{padding-left:1.4em}
+h1,h2,h3,h4{break-after:avoid;page-break-after:avoid;break-inside:avoid}
+table{font-size:8pt} a{overflow-wrap:anywhere}
+/* keep-with-next: reserve space under each heading so a heading near the page bottom moves to the next page */
+h2::after,h3::after,h4::after{content:"";display:block;height:5cm;margin-bottom:-5cm}
+h4{font-size:9.5pt;margin:.8em 0 .3em}
+img{max-height:9cm}

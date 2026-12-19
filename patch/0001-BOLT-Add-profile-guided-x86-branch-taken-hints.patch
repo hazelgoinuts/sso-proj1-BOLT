@@ -1,0 +1,615 @@
+From d8cef02a5bb706f03a656ba74cb102eecebe752c Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E5=88=98=E6=AC=A3=E6=BD=BC?= <2575862154@qq.com>
+Date: Wed, 16 Dec 2026 20:50:24 +0800
+Subject: [PATCH] [BOLT] Add profile-guided x86 branch-taken hints
+
+Add a pass, enabled with --branch-hint, that puts the x86 branch-taken
+hint prefix (0x3E) on conditional branches that the profile shows as
+likely taken in the final code layout.
+
+Starting with Redwood Cove, Intel cores use the prefix when the branch
+predictor has no entry for a Jcc: the decoder redirects the front end to
+the branch target instead of statically predicting not-taken. A taken
+branch then costs a decode-time resteer instead of a full misprediction.
+The hint is ignored for branches the predictor knows, so it pays off in
+programs whose hot taken branches exceed the predictor capacity.
+
+Block reordering turns most hot edges into fall-throughs. The branches
+that stay taken are loop back edges, branches into blocks with several
+hot predecessors, and conditional tail calls. The pass runs after every
+pass that changes the layout or the branches, so it sees the direction
+each branch has in the output. It hints a branch when the profile shows
+it taken in more than --branch-hint-threshold percent of its executions
+(default 80) and at least --branch-hint-min-count times (default 1).
+
+The hint is a separate DS_PREFIX instruction in front of the Jcc, as in
+the X86 backend (X86MCInstLower.cpp). The input offset of the branch
+moves to the prefix so that the address map keeps pointing at the start
+of the hinted branch.
+
+Without --branch-hint BOLT output does not change.
+---
+ bolt/docs/CommandLineArgumentReference.md |  15 ++
+ bolt/include/bolt/Core/MCPlusBuilder.h    |   9 +
+ bolt/include/bolt/Passes/BranchHint.h     |  73 ++++++++
+ bolt/lib/Passes/BranchHint.cpp            | 139 +++++++++++++++
+ bolt/lib/Passes/CMakeLists.txt            |   1 +
+ bolt/lib/Rewrite/BinaryPassManager.cpp    |  20 +++
+ bolt/lib/Target/X86/X86MCPlusBuilder.cpp  |  13 ++
+ bolt/test/X86/branch-hint.s               | 204 ++++++++++++++++++++++
+ 8 files changed, 474 insertions(+)
+ create mode 100644 bolt/include/bolt/Passes/BranchHint.h
+ create mode 100644 bolt/lib/Passes/BranchHint.cpp
+ create mode 100644 bolt/test/X86/branch-hint.s
+
+diff --git a/bolt/docs/CommandLineArgumentReference.md b/bolt/docs/CommandLineArgumentReference.md
+index 0228b6694..e8b8f5853 100644
+--- a/bolt/docs/CommandLineArgumentReference.md
++++ b/bolt/docs/CommandLineArgumentReference.md
+@@ -427,6 +427,21 @@
+ 
+   Seed for randomization
+ 
++- `--branch-hint`
++
++  Put the x86 branch-taken hint prefix (0x3E) on conditional branches that the
++  profile shows as likely taken in the final layout
++
++- `--branch-hint-min-count=<uint>`
++
++  Do not hint branches taken fewer than this many times in the profile
++  (default: 1)
++
++- `--branch-hint-threshold=<uint>`
++
++  Hint a conditional branch as taken when the profile shows it taken in more
++  than this percentage of its executions (default: 80)
++
+ - `--cg-from-perf-data`
+ 
+   Use perf data directly when constructing the call graph for stale functions
+diff --git a/bolt/include/bolt/Core/MCPlusBuilder.h b/bolt/include/bolt/Core/MCPlusBuilder.h
+index 04621e8fa..105ab593c 100644
+--- a/bolt/include/bolt/Core/MCPlusBuilder.h
++++ b/bolt/include/bolt/Core/MCPlusBuilder.h
+@@ -1919,6 +1919,15 @@ public:
+     llvm_unreachable("not implemented");
+   }
+ 
++  /// Create in \p Hint a prefix that, emitted right before the conditional
++  /// branch \p CondBranch, tells the CPU to predict the branch as taken when
++  /// its predictor has no history for it. Return false if the target or the
++  /// branch does not support such a hint.
++  virtual bool createBranchTakenHint(MCInst &Hint,
++                                     const MCInst &CondBranch) const {
++    return false;
++  }
++
+   /// Create a return instruction.
+   virtual void createReturn(MCInst &Inst) const {
+     llvm_unreachable("not implemented");
+diff --git a/bolt/include/bolt/Passes/BranchHint.h b/bolt/include/bolt/Passes/BranchHint.h
+new file mode 100644
+index 000000000..9197acb8d
+--- /dev/null
++++ b/bolt/include/bolt/Passes/BranchHint.h
+@@ -0,0 +1,73 @@
++//===- bolt/Passes/BranchHint.h ---------------------------------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef BOLT_PASSES_BRANCHHINT_H
++#define BOLT_PASSES_BRANCHHINT_H
++
++#include "bolt/Passes/BinaryPasses.h"
++
++// A conditional branch that the branch predictor has never seen, or has
++// evicted, is statically predicted as not taken. If it is taken, the CPU only
++// finds out when the branch executes and pays for a full pipeline flush.
++//
++// Recent x86 cores accept a branch-taken hint: the 0x3E prefix on a Jcc makes
++// the decoder redirect the front end to the branch target when the predictor
++// has no entry for the branch. This turns the flush into a much cheaper
++// decode-time resteer. The hint is ignored when the predictor has history for
++// the branch.
++//
++// Block layout makes the hot successor the fall-through wherever it can, but
++// some hot edges stay taken: loop back edges, branches into a block with
++// several hot predecessors, and conditional tail calls. This pass uses the
++// profile to find conditional branches that stay likely-taken in the final
++// layout and puts the hint prefix in front of them:
++//
++//   cmp ...                 cmp ...
++//   jne .Lhot       =>      ds jne .Lhot      # 3e 75 xx
++//
++// The pass runs after every pass that changes the layout or the branches, so
++// "taken" refers to the direction in the emitted code.
++
++namespace llvm {
++namespace bolt {
++
++class BranchHintPass : public BinaryFunctionPass {
++  /// Conditional branches that received a hint.
++  uint64_t NumHints = 0;
++
++  /// Profile count of taken executions of hinted branches.
++  uint64_t HintedTakenCount = 0;
++
++  /// Profile count of taken executions of all conditional branches seen.
++  uint64_t TotalTakenCount = 0;
++
++  /// Return true if a branch taken \p TakenCount times out of \p ExecCount
++  /// executions should get a hint.
++  bool isLikelyTaken(uint64_t TakenCount, uint64_t ExecCount) const;
++
++  void runOnFunction(BinaryFunction &BF);
++
++public:
++  explicit BranchHintPass(const cl::opt<bool> &PrintPass)
++      : BinaryFunctionPass(PrintPass) {}
++
++  const char *getName() const override { return "branch-hint"; }
++
++  /// The pass runs on finalized functions, which the default predicate skips.
++  bool shouldOptimize(const BinaryFunction &BF) const override {
++    return BF.isSimple() && BF.hasCFG() && !BF.isIgnored() &&
++           BF.hasValidProfile();
++  }
++
++  Error runOnFunctions(BinaryContext &BC) override;
++};
++
++} // namespace bolt
++} // namespace llvm
++
++#endif
+diff --git a/bolt/lib/Passes/BranchHint.cpp b/bolt/lib/Passes/BranchHint.cpp
+new file mode 100644
+index 000000000..b9794644b
+--- /dev/null
++++ b/bolt/lib/Passes/BranchHint.cpp
+@@ -0,0 +1,139 @@
++//===- bolt/Passes/BranchHint.cpp -----------------------------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// This file implements the BranchHintPass class.
++//
++//===----------------------------------------------------------------------===//
++
++#include "bolt/Passes/BranchHint.h"
++#include "llvm/ADT/STLExtras.h"
++#include "llvm/Support/CommandLine.h"
++#include "llvm/Support/Format.h"
++
++using namespace llvm;
++
++namespace opts {
++extern cl::OptionCategory BoltOptCategory;
++
++static cl::opt<unsigned> BranchHintThreshold(
++    "branch-hint-threshold",
++    cl::desc("hint a conditional branch as taken when the profile shows it "
++             "taken in more than this percentage of its executions "
++             "(default: 80)"),
++    cl::init(80), cl::cat(BoltOptCategory));
++
++static cl::opt<unsigned> BranchHintMinCount(
++    "branch-hint-min-count",
++    cl::desc("do not hint branches taken fewer than this many times in the "
++             "profile (default: 1)"),
++    cl::init(1), cl::cat(BoltOptCategory));
++} // namespace opts
++
++namespace llvm {
++namespace bolt {
++
++bool BranchHintPass::isLikelyTaken(uint64_t TakenCount,
++                                   uint64_t ExecCount) const {
++  if (TakenCount < opts::BranchHintMinCount || TakenCount == 0)
++    return false;
++  return TakenCount * 100.0 >
++         ExecCount * static_cast<double>(opts::BranchHintThreshold);
++}
++
++void BranchHintPass::runOnFunction(BinaryFunction &BF) {
++  BinaryContext &BC = BF.getBinaryContext();
++  for (BinaryBasicBlock &BB : BF) {
++    if (BB.empty())
++      continue;
++
++    // The conditional branch ends the block, or is followed only by an
++    // unconditional branch.
++    MCInst *CondBranch = nullptr;
++    for (MCInst &Inst : llvm::reverse(BB)) {
++      if (BC.MIB->isPseudo(Inst) || BC.MIB->isUnconditionalBranch(Inst))
++        continue;
++      if (BC.MIB->isConditionalBranch(Inst))
++        CondBranch = &Inst;
++      break;
++    }
++    if (!CondBranch)
++      continue;
++
++    uint64_t TakenCount;
++    uint64_t FallthroughCount;
++    if (BC.MIB->getConditionalTailCall(*CondBranch)) {
++      // The edge to the callee is not in the CFG. Its count is kept in an
++      // annotation. The only successor is the block reached when the call is
++      // not taken.
++      if (BB.succ_size() != 1)
++        continue;
++      TakenCount = BC.MIB->getAnnotationWithDefault<uint64_t>(
++          *CondBranch, "CTCTakenCount", BinaryBasicBlock::COUNT_NO_PROFILE);
++      FallthroughCount = BB.getBranchInfo(**BB.succ_begin()).Count;
++    } else {
++      if (BB.succ_size() != 2)
++        continue;
++      const BinaryBasicBlock *TakenBB = BB.getConditionalSuccessor(true);
++      // Skip a branch whose two edges lead to the same block, and a branch
++      // that is out of sync with the CFG.
++      if (TakenBB == BB.getConditionalSuccessor(false) ||
++          TakenBB->getLabel() != BC.MIB->getTargetSymbol(*CondBranch))
++        continue;
++      TakenCount = BB.getTakenBranchInfo().Count;
++      FallthroughCount = BB.getFallthroughBranchInfo().Count;
++    }
++    if (TakenCount == BinaryBasicBlock::COUNT_NO_PROFILE ||
++        FallthroughCount == BinaryBasicBlock::COUNT_NO_PROFILE)
++      continue;
++
++    TotalTakenCount += TakenCount;
++    if (!isLikelyTaken(TakenCount, TakenCount + FallthroughCount))
++      continue;
++
++    MCInst Hint;
++    if (!BC.MIB->createBranchTakenHint(Hint, *CondBranch))
++      continue;
++    // The address of a prefixed branch is the address of its prefix. Move the
++    // input offset of the branch to the prefix, so that the address map (BAT,
++    // debug info) translates the address of the hinted branch back to the
++    // original branch.
++    if (std::optional<uint32_t> Offset = BC.MIB->getOffset(*CondBranch)) {
++      BC.MIB->setOffset(Hint, *Offset);
++      BC.MIB->clearOffset(*CondBranch);
++    }
++
++    BB.insertInstruction(BB.findInstruction(CondBranch), std::move(Hint));
++    ++NumHints;
++    HintedTakenCount += TakenCount;
++  }
++}
++
++Error BranchHintPass::runOnFunctions(BinaryContext &BC) {
++  if (!BC.isX86()) {
++    BC.errs() << "BOLT-ERROR: " << getName() << " is supported only on X86\n";
++    exit(1);
++  }
++
++  for (auto &It : BC.getBinaryFunctions()) {
++    BinaryFunction &BF = It.second;
++    if (!shouldOptimize(BF))
++      continue;
++    runOnFunction(BF);
++  }
++
++  const double Coverage =
++      TotalTakenCount ? 100.0 * HintedTakenCount / TotalTakenCount : 0.0;
++  BC.outs() << "BOLT-INFO: branch-hint: inserted " << NumHints
++            << " branch-taken hints covering " << HintedTakenCount << " of "
++            << TotalTakenCount << " taken conditional branches in the profile"
++            << format(" (%.1f%%)\n", Coverage);
++  return Error::success();
++}
++
++} // end namespace bolt
++} // end namespace llvm
+diff --git a/bolt/lib/Passes/CMakeLists.txt b/bolt/lib/Passes/CMakeLists.txt
+index a7514d4be..4e51ba0ad 100644
+--- a/bolt/lib/Passes/CMakeLists.txt
++++ b/bolt/lib/Passes/CMakeLists.txt
+@@ -4,6 +4,7 @@ add_llvm_library(LLVMBOLTPasses
+   AllocCombiner.cpp
+   AsmDump.cpp
+   BinaryPasses.cpp
++  BranchHint.cpp
+   BranchLivenessUtils.cpp
+   CMOVConversion.cpp
+   CacheMetrics.cpp
+diff --git a/bolt/lib/Rewrite/BinaryPassManager.cpp b/bolt/lib/Rewrite/BinaryPassManager.cpp
+index 9bc3f1b62..d44811df9 100644
+--- a/bolt/lib/Rewrite/BinaryPassManager.cpp
++++ b/bolt/lib/Rewrite/BinaryPassManager.cpp
+@@ -11,6 +11,7 @@
+ #include "bolt/Passes/Aligner.h"
+ #include "bolt/Passes/AllocCombiner.h"
+ #include "bolt/Passes/AsmDump.h"
++#include "bolt/Passes/BranchHint.h"
+ #include "bolt/Passes/CMOVConversion.h"
+ #include "bolt/Passes/FixRISCVCallsPass.h"
+ #include "bolt/Passes/FixRelaxationPass.h"
+@@ -188,6 +189,11 @@ static cl::opt<bool>
+                             cl::desc("print functions after clustering"),
+                             cl::Hidden, cl::cat(BoltOptCategory));
+ 
++static cl::opt<bool>
++    PrintBranchHint("print-branch-hint",
++                    cl::desc("print functions after branch hint insertion"),
++                    cl::Hidden, cl::cat(BoltOptCategory));
++
+ static cl::opt<bool> PrintRetpolineInsertion(
+     "print-retpoline-insertion",
+     cl::desc("print functions after retpoline insertion pass"), cl::Hidden,
+@@ -280,6 +286,13 @@ static cl::opt<bool> ThreeWayBranchFlag("three-way-branch",
+                                         cl::ReallyHidden,
+                                         cl::cat(BoltOptCategory));
+ 
++static cl::opt<bool>
++    BranchHintFlag("branch-hint",
++                   cl::desc("put the x86 branch-taken hint prefix (0x3E) on "
++                            "conditional branches that the profile shows as "
++                            "likely taken in the final layout"),
++                   cl::cat(BoltOptCategory));
++
+ static cl::opt<bool> CMOVConversionFlag("cmov-conversion",
+                                         cl::desc("fold jcc+mov into cmov"),
+                                         cl::ReallyHidden,
+@@ -571,6 +584,13 @@ Error BinaryFunctionPassManager::runAllPasses(BinaryContext &BC) {
+   Manager.registerPass(
+       std::make_unique<RetpolineInsertion>(PrintRetpolineInsertion));
+ 
++  // Hint likely-taken conditional branches. This must run after every pass
++  // that changes the layout, reverses or retargets branches, or inserts
++  // instructions before terminators: the hint has to sit right before its
++  // branch and describe the direction in the emitted code.
++  Manager.registerPass(std::make_unique<BranchHintPass>(PrintBranchHint),
++                       opts::BranchHintFlag);
++
+   // This pass turns tail calls into jumps which makes them invisible to
+   // function reordering. It's unsafe to use any CFG or instruction analysis
+   // after this point.
+diff --git a/bolt/lib/Target/X86/X86MCPlusBuilder.cpp b/bolt/lib/Target/X86/X86MCPlusBuilder.cpp
+index f2a52e188..0b938f9fd 100644
+--- a/bolt/lib/Target/X86/X86MCPlusBuilder.cpp
++++ b/bolt/lib/Target/X86/X86MCPlusBuilder.cpp
+@@ -2398,6 +2398,19 @@ public:
+     Inst.clear();
+   }
+ 
++  bool createBranchTakenHint(MCInst &Hint,
++                             const MCInst &CondBranch) const override {
++    // Only Jcc takes the hint. JRCXZ and LOOP do not.
++    if (getCondCode(CondBranch) == X86::COND_INVALID)
++      return false;
++    // The DS segment override (0x3E) in front of a Jcc is the branch-taken
++    // hint. Keep the source location of the branch for the line table.
++    Hint.clear();
++    Hint.setOpcode(X86::DS_PREFIX);
++    Hint.setLoc(CondBranch.getLoc());
++    return true;
++  }
++
+   void createReturn(MCInst &Inst) const override {
+     Inst.setOpcode(X86::RET64);
+     Inst.clear();
+diff --git a/bolt/test/X86/branch-hint.s b/bolt/test/X86/branch-hint.s
+new file mode 100644
+index 000000000..280f440a1
+--- /dev/null
++++ b/bolt/test/X86/branch-hint.s
+@@ -0,0 +1,204 @@
++## Check that --branch-hint puts the x86 branch-taken hint prefix (0x3E) on the
++## conditional branches that the profile shows as likely taken in the final
++## layout, and on no other branch.
++
++# REQUIRES: system-linux
++
++# RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %s -o %t.o
++# RUN: link_fdata %s %t.o %t.fdata
++# RUN: llvm-strip --strip-unneeded %t.o
++# RUN: %clang %cflags %t.o -o %t.exe -Wl,-q -nostdlib
++
++## Default threshold: branches taken in more than 80% of their executions.
++# RUN: llvm-bolt %t.exe -o %t.t80 --data %t.fdata --reorder-blocks=none \
++# RUN:   --branch-hint --print-branch-hint 2>&1 \
++# RUN:   | FileCheck %s --check-prefixes=CHECK,T80
++# RUN: llvm-objdump -d %t.t80 | FileCheck %s --check-prefix=OBJDUMP
++
++## A lower threshold also hints the branch taken 60% of the time.
++# RUN: llvm-bolt %t.exe -o %t.t50 --data %t.fdata --reorder-blocks=none \
++# RUN:   --branch-hint --branch-hint-threshold=50 --print-branch-hint 2>&1 \
++# RUN:   | FileCheck %s --check-prefixes=CHECK,T50
++
++## The minimum count filters out branches that are rarely executed.
++# RUN: llvm-bolt %t.exe -o %t.min --data %t.fdata --reorder-blocks=none \
++# RUN:   --branch-hint --branch-hint-min-count=1000 --print-branch-hint 2>&1 \
++# RUN:   | FileCheck %s --check-prefix=MINCNT
++
++## The hint follows the final layout: once block reordering turns a hot taken
++## edge into a fall-through, the reversed branch gets no hint.
++# RUN: llvm-bolt %t.exe -o %t.tsp --data %t.fdata --reorder-blocks=ext-tsp \
++# RUN:   --branch-hint --print-branch-hint 2>&1 \
++# RUN:   | FileCheck %s --check-prefix=TSP
++
++## The address map records a hinted branch at the address of its prefix: the
++## entry of the loop branch stays at offset 6 and the next block moves by one
++## byte.
++# RUN: llvm-bolt %t.exe -o %t.bat --data %t.fdata --reorder-blocks=none \
++# RUN:   --branch-hint --enable-bat
++# RUN: llvm-bat-dump %t.bat --dump-all | FileCheck %s --check-prefix=BAT
++
++## Without the option the output has no hints.
++# RUN: llvm-bolt %t.exe -o %t.nohint --data %t.fdata --reorder-blocks=none
++# RUN: llvm-objdump -d %t.nohint | FileCheck %s --check-prefix=NOHINT
++
++# T80: BOLT-INFO: branch-hint: inserted 3 branch-taken hints covering 2890 of 2955 taken conditional branches in the profile (97.8%)
++# T50: BOLT-INFO: branch-hint: inserted 4 branch-taken hints covering 2950 of 2955 taken conditional branches in the profile (99.8%)
++
++# CHECK-LABEL: Binary Function "loop" after branch-hint
++# CHECK:       cmpl %edi, %eax
++# CHECK-NEXT:  ds
++# CHECK-NEXT:  jne .Ltmp
++
++# CHECK-LABEL: Binary Function "mostly" after branch-hint
++# CHECK:       testl %edi, %edi
++# T50-NEXT:    ds
++# CHECK-NEXT:  je .Ltmp
++
++# CHECK-LABEL: Binary Function "rare" after branch-hint
++# CHECK:       testl %edi, %edi
++# CHECK-NEXT:  js .Ltmp
++
++# CHECK-LABEL: Binary Function "flip" after branch-hint
++# CHECK:       cmpl $0x7, %edi
++# CHECK-NEXT:  ds
++# CHECK-NEXT:  jb .Ltmp
++
++# CHECK-LABEL: Binary Function "ctc" after branch-hint
++# CHECK:       cmpl $0x1, %edi
++# CHECK-NEXT:  ds
++# CHECK-NEXT:  jg target # TAILCALL
++
++# OBJDUMP-LABEL: <loop>:
++# OBJDUMP:       3e 75 {{..}} {{.*}}jne
++# OBJDUMP-LABEL: <mostly>:
++# OBJDUMP-NOT:   3e 74
++# OBJDUMP-LABEL: <rare>:
++# OBJDUMP-NOT:   3e 78
++# OBJDUMP-LABEL: <flip>:
++# OBJDUMP:       3e 72 {{..}} {{.*}}jb
++# OBJDUMP-LABEL: <ctc>:
++# OBJDUMP:       3e 7f {{..}} {{.*}}jg
++
++# MINCNT: BOLT-INFO: branch-hint: inserted 1 branch-taken hints covering 1000 of 2955 taken conditional branches in the profile (33.8%)
++# MINCNT-LABEL: Binary Function "loop" after branch-hint
++# MINCNT:       cmpl %edi, %eax
++# MINCNT-NEXT:  ds
++# MINCNT-NEXT:  jne .Ltmp
++# MINCNT-LABEL: Binary Function "flip" after branch-hint
++# MINCNT:       cmpl $0x7, %edi
++# MINCNT-NEXT:  jb .Ltmp
++
++# TSP: BOLT-INFO: branch-hint: inserted 2 branch-taken hints covering 1900 of 1955 taken conditional branches in the profile (97.2%)
++# TSP-LABEL: Binary Function "flip" after branch-hint
++# TSP:       cmpl $0x7, %edi
++# TSP-NEXT:  jae .LFT
++
++# BAT:      BB mappings:
++# BAT:      0x2 -> 0x2 hash
++# BAT-NEXT: 0x6 -> 0x6 (branch)
++# BAT-NEXT: 0x9 -> 0x8 hash
++
++# NOHINT:     <loop>:
++# NOHINT-NOT: {{^ *[0-9a-f]+: 3e 7}}
++
++  .text
++
++## Loop back edge, taken 1000 times out of 1010.
++  .globl loop
++  .type loop, %function
++loop:
++  xorl %eax, %eax
++.Jloop_body:
++  incl %eax
++  cmpl %edi, %eax
++.Jloop_br:
++  jne .Jloop_body
++# FDATA: 1 loop #.Jloop_br# 1 loop #.Jloop_body# 0 1000
++# FDATA: 1 loop #.Jloop_br# 1 loop #.Jloop_exit# 0 10
++.Jloop_exit:
++  retq
++  .size loop, .-loop
++
++## Forward branch, taken 60 times out of 100.
++  .globl mostly
++  .type mostly, %function
++mostly:
++  testl %edi, %edi
++.Jmostly_br:
++  je .Jmostly_taken
++# FDATA: 1 mostly #.Jmostly_br# 1 mostly #.Jmostly_taken# 0 60
++# FDATA: 1 mostly #.Jmostly_br# 1 mostly #.Jmostly_ft# 0 40
++.Jmostly_ft:
++  incl %edi
++.Jmostly_taken:
++  movl %edi, %eax
++  retq
++  .size mostly, .-mostly
++
++## Forward branch, taken 5 times out of 100.
++  .globl rare
++  .type rare, %function
++rare:
++  testl %edi, %edi
++.Jrare_br:
++  js .Jrare_taken
++# FDATA: 1 rare #.Jrare_br# 1 rare #.Jrare_taken# 0 5
++# FDATA: 1 rare #.Jrare_br# 1 rare #.Jrare_ft# 0 95
++.Jrare_ft:
++  incl %edi
++.Jrare_taken:
++  movl %edi, %eax
++  retq
++  .size rare, .-rare
++
++## Forward branch over a cold block, taken 990 times out of 1000. Block
++## reordering makes the hot successor the fall-through.
++  .globl flip
++  .type flip, %function
++flip:
++  cmpl $7, %edi
++.Jflip_br:
++  jb .Jflip_hot
++# FDATA: 1 flip #.Jflip_br# 1 flip #.Jflip_hot# 0 990
++# FDATA: 1 flip #.Jflip_br# 1 flip #.Jflip_cold# 0 10
++.Jflip_cold:
++  negl %edi
++  addl $7, %edi
++.Jflip_hot:
++  movl %edi, %eax
++  retq
++  .size flip, .-flip
++
++## Conditional tail call, taken 900 times out of 1000.
++  .globl ctc
++  .type ctc, %function
++ctc:
++  cmpl $1, %edi
++.Jctc_br:
++  jg target
++# FDATA: 1 ctc #.Jctc_br# 1 target 0 0 900
++# FDATA: 1 ctc #.Jctc_br# 1 ctc #.Jctc_ft# 0 100
++.Jctc_ft:
++  xorl %eax, %eax
++  retq
++  .size ctc, .-ctc
++
++  .globl target
++  .type target, %function
++target:
++  movl $1, %eax
++  retq
++  .size target, .-target
++
++  .globl _start
++  .type _start, %function
++_start:
++  movl $3, %edi
++  call loop
++  call mostly
++  call rare
++  call flip
++  call ctc
++  retq
++  .size _start, .-_start
+-- 
+2.43.0
+

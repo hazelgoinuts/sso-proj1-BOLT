@@ -1,0 +1,8 @@
+/work/
+/results/
+/workloads/clang/prebuilt/
+/workloads/clang/inputs/
+/workloads/synth/prebuilt/
+*.tar.gz
+__pycache__/
+.DS_Store
